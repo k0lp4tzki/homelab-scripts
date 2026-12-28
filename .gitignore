@@ -1,0 +1,12 @@
+# Real configuration never belongs in this repository
+*.env
+*.conf
+tomatorr.json
+*_cache.json
+sortarr.*.json
+sortbyage.json
+
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
