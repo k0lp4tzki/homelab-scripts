@@ -3,6 +3,7 @@
 *.conf
 tomatorr.json
 *_cache.json
+*.pending.json
 sortarr.*.json
 sortbyage.json
 

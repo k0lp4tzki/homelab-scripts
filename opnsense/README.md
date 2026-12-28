@@ -33,6 +33,8 @@ Runs permanently and watches a cluster of two firewalls that share their address
 
 The Fritzbox cannot forward ports to a CARP address. After a failover, the forwards would still point to the old firewall. The monitor notices the new master and rewrites them through the Fritzbox API (TR-064).
 
+The Fritzbox only accepts a new forward once the old one is deleted. So that none gets lost, the monitor saves the forwards to a file before it moves them and retries until all of them are in place, even after a restart. The file `opnsense-ha-monitor.pending.json` lies next to the config file and disappears when the move is complete.
+
 Discord messages are sent for events only, each with an all-clear:
 
 | Event | Reported after |

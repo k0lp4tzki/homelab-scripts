@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-OPNsense HA Monitor v3.4
+OPNsense HA Monitor v3.5
 - CARP-Status via POST /api/diagnostics/interface/getVipStatus (mode[]=carp)
 - WAN-Master aus WAN-CARP; Fallback LAN-CARP
 - Failover erst nach STABLE_CHECKS gleichen Messungen
@@ -14,10 +14,13 @@ OPNsense HA Monitor v3.4
   Knoten weg, kein Master, Fritzbox-Fehler) jeweils mit Entwarnung,
   Heartbeat standardmäßig 1x täglich (0 = aus), Fehler in der Hauptschleife
   und fehlgeschlagene Fritzbox-Reapplies werden gedrosselt
+- v3.5: Portfreigaben gehen nicht mehr verloren, wenn das Neu-Anlegen scheitert;
+  auch einzelne fehlgeschlagene Freigaben werden erneut versucht
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -25,7 +28,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 from xml.sax.saxutils import escape
 
@@ -128,6 +131,11 @@ FRITZBOX_CARP_WAN_IPS = frozenset(
     ip.strip()
     for ip in os.getenv("FRITZBOX_CARP_WAN_IPS", ",".join(n["wan_ip"] for n in NODES.values())).split(",")
     if ip.strip()
+)
+# Merkt sich Portfreigaben, die gerade umziehen (siehe reapply_fritzbox_port_forwards)
+FRITZBOX_PENDING_FILE = os.getenv(
+    "FRITZBOX_PENDING_FILE",
+    os.path.join(os.path.dirname(CONFIG_FILE), "opnsense-ha-monitor.pending.json"),
 )
 FRITZBOX_ROUTE_ENABLED = _env_bool("FRITZBOX_ROUTE_ENABLED", "true")
 FRITZBOX_WAN_CIDR = os.getenv("FRITZBOX_WAN_CIDR", "192.168.178.0/24")
@@ -687,10 +695,57 @@ def _is_carp_mapping(mapping: PortMapping) -> bool:
     return False
 
 
+def _mapping_key(mapping: PortMapping) -> tuple[int, str, str]:
+    return mapping.external_port, mapping.protocol, mapping.remote_host
+
+
+# Freigaben, deren Umzug begonnen hat und noch nicht bestätigt ist; None = noch nicht geladen
+_pending_mappings: Optional[dict[tuple[int, str, str], PortMapping]] = None
+
+
+def _load_pending() -> dict[tuple[int, str, str], PortMapping]:
+    global _pending_mappings
+    if _pending_mappings is None:
+        _pending_mappings = {}
+        try:
+            with open(FRITZBOX_PENDING_FILE, encoding="utf-8") as fh:
+                loaded = [PortMapping(**entry) for entry in json.load(fh)]
+            _pending_mappings = {_mapping_key(m): m for m in loaded}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError) as e:
+            logger.error("%s nicht lesbar, wird ignoriert: %s", FRITZBOX_PENDING_FILE, e)
+    return _pending_mappings
+
+
+def _save_pending() -> None:
+    """Fehler beim Schreiben halten den Failover nicht auf, der Stand bleibt im Speicher."""
+    tmp = f"{FRITZBOX_PENDING_FILE}.tmp"
+    try:
+        if not _pending_mappings:
+            if os.path.exists(FRITZBOX_PENDING_FILE):
+                os.remove(FRITZBOX_PENDING_FILE)
+            return
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump([asdict(m) for m in _pending_mappings.values()], fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, FRITZBOX_PENDING_FILE)
+    except OSError as e:
+        logger.error("%s nicht schreibbar: %s", FRITZBOX_PENDING_FILE, e)
+
+
 def reapply_fritzbox_port_forwards(master_key: str) -> tuple[bool, str]:
     """
     Portfreigaben auf die WAN-IP des aktuellen Masters umschreiben.
     Entspricht manuellem Neu-Anlegen + „Übernehmen“ in der Fritzbox-UI.
+
+    Die alte Freigabe muss gelöscht werden, bevor die neue angelegt werden kann.
+    Damit sie dabei nicht verloren geht, wird sie vorher in FRITZBOX_PENDING_FILE
+    gesichert und erst entfernt, wenn die neue angelegt ist. Der nächste Versuch
+    legt sie von dort wieder an, auch nach einem Neustart.
+
+    Erfolg nur, wenn alle Freigaben umgezogen sind, sonst versucht es main() erneut.
     """
     if not FRITZBOX_ENABLED:
         return True, "Fritzbox-Reapply deaktiviert"
@@ -717,16 +772,26 @@ def reapply_fritzbox_port_forwards(master_key: str) -> tuple[bool, str]:
     except Exception as e:
         return False, f"TR-064 Fehler: {e}"
 
+    # Freigaben, die ein früherer Versuch gelöscht, aber nicht neu angelegt hat
+    pending = _load_pending()
+    present = {_mapping_key(m) for m in mappings}
+    mappings += [m for key, m in pending.items() if key not in present]
+
     if not mappings:
         return False, f"Keine CARP-Portfreigaben auf {FRITZBOX_HOST} gefunden"
+
+    if FRITZBOX_PORTS:
+        mappings = [m for m in mappings if m.external_port in FRITZBOX_PORTS]
+
+    moving = {_mapping_key(m): m for m in mappings if m.internal_client != target_ip}
+    if moving:
+        pending.update(moving)
+        _save_pending()
 
     refreshed: list[str] = []
     errors: list[str] = []
 
     for old in mappings:
-        if FRITZBOX_PORTS and old.external_port not in FRITZBOX_PORTS:
-            continue
-
         new_mapping = PortMapping(
             external_port=old.external_port,
             internal_port=old.internal_port,
@@ -738,7 +803,7 @@ def reapply_fritzbox_port_forwards(master_key: str) -> tuple[bool, str]:
         )
 
         try:
-            if old.internal_client != target_ip:
+            if old.internal_client != target_ip and _mapping_key(old) in present:
                 try:
                     fb.delete_port_mapping(old)
                     logger.info(
@@ -758,6 +823,7 @@ def reapply_fritzbox_port_forwards(master_key: str) -> tuple[bool, str]:
 
             # Immer AddPortMapping — auch bei gleicher IP (Fritzbox-Cache-Refresh)
             fb.add_port_mapping(new_mapping)
+            pending.pop(_mapping_key(old), None)
             refreshed.append(f"{old.external_port}/{old.protocol}→{target_ip}:{old.internal_port}")
             logger.info(
                 "Portfreigabe re-applied: %s %s → %s:%s",
@@ -770,12 +836,10 @@ def reapply_fritzbox_port_forwards(master_key: str) -> tuple[bool, str]:
             errors.append(f"{old.external_port}/{old.protocol}: {e}")
             logger.error("Reapply fehlgeschlagen für %s: %s", old.external_port, e)
 
-    if errors and not refreshed:
-        return False, "; ".join(errors)
-
+    _save_pending()
     msg = f"{len(refreshed)} Regel(n) → {target_ip}: " + ", ".join(refreshed)
     if errors:
-        msg += f" | Warnungen: {'; '.join(errors)}"
+        return False, f"{len(errors)} Regel(n) nicht umgezogen: {'; '.join(errors)} | {msg}"
     return True, msg
 
 
@@ -807,7 +871,7 @@ def check_config() -> None:
 
 def main() -> None:
     logger.info("=" * 60)
-    logger.info(" OPNsense HA Monitor v3.4 (ereignisbasiertes Discord)")
+    logger.info(" OPNsense HA Monitor v3.5 (ereignisbasiertes Discord)")
     logger.info("=" * 60)
     check_config()
     logger.info(
@@ -977,6 +1041,9 @@ def main() -> None:
                             f"Meldung erst wieder bei Erfolg oder anderem Fehler."
                         )
                     fritz_last_error = detail
+                    # Regeln können jetzt auf verschiedene Knoten zeigen. Auch bei Rückkehr
+                    # zum vorigen Master muss deshalb neu umgeschrieben werden.
+                    fritzbox_applied_for = None
                     fritz_retry_at = now + fritz_retry_delay
                     fritz_retry_delay = min(fritz_retry_delay * 2, FRITZBOX_RETRY_MAX)
 
