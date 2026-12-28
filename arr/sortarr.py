@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""
+Sortiert Serien/Filme nach Altersfreigabe in die richtige Bibliothek (Sonarr/Radarr API v3 + TMDB).
+Benötigt nur die Python-Standardbibliothek (ab 3.9).
+
+  python3 sortarr.py sonarr                    # nur anzeigen
+  python3 sortarr.py sonarr --move             # verschieben, mit Rückfrage
+  python3 sortarr.py radarr --kids KIDS --default DEFAULT --max-age 12
+
+Umgebungsvariablen: TMDB_TOKEN (Bearer-Token oder API-Key), SONARR_API_KEY / RADARR_API_KEY,
+optional SONARR_URL / RADARR_URL.
+
+Regeln:
+  DEFAULT → KIDS   Freigabe höchstens --max-age UND ein Genre aus --genres
+  KIDS → DEFAULT   Freigabe über --max-age
+  Ohne Freigabe wird nie verschoben. Fehlt eine deutsche Freigabe, wird die der USA umgerechnet
+  und als Schätzung markiert; Schätzungen gehen nur nach einzelner Rückfrage durch.
+
+Verschoben wird über Sonarr/Radarr selbst, damit deren Pfade stimmen.
+
+Snapshot (sortbyage.json neben dem Skript): TMDB-Daten je Titel und deine „nie“-Entscheidungen.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+
+APPS = {
+    "sonarr": {"name": "Sonarr", "port": 8989, "list": "/series", "ids": "seriesIds", "command": "BulkMoveSeries"},
+    "radarr": {"name": "Radarr", "port": 7878, "list": "/movie", "ids": "movieIds", "command": "BulkMoveMovie"},
+}
+TMDB = os.environ.get("TMDB_URL", "https://api.themoviedb.org/3")
+DAY = 86400
+TTL_RATED = 90 * DAY
+TTL_UNRATED = 14 * DAY   # keine Freigabe oder nicht gefunden: öfter nachsehen
+# US-Freigaben, vorsichtig auf Mindestalter umgerechnet
+US = {"g": 0, "tv-y": 0, "tv-g": 0, "tv-y7": 6, "tv-y7-fv": 6, "pg": 6, "tv-pg": 12, "pg-13": 12,
+      "tv-14": 16, "r": 16, "nc-17": 18, "tv-ma": 18}
+DE = {"0": 0, "6": 6, "12": 12, "16": 16, "18": 18}
+
+
+class ApiError(Exception):
+    def __init__(self, text, status=None):
+        super().__init__(text)
+        self.status = status
+
+
+def http(method, url, headers, body=None, timeout=60):
+    where = f"{method} {urllib.parse.urlsplit(url).path}"
+    for attempt in range(5):
+        req = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode(),
+                                     headers={**headers, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+            return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < 4:
+                retry = e.headers.get("Retry-After") or ""
+                time.sleep(int(retry) if retry.isdigit() else 2 ** attempt)
+                continue
+            raise ApiError(f"{where}: HTTP {e.code} {e.read().decode(errors='replace')[:200]}", e.code) from e
+        except OSError as e:
+            raise ApiError(f"{where}: {e}") from e
+        except ValueError as e:
+            raise ApiError(f"{where}: Antwort ist kein JSON") from e
+
+
+# ---------- TMDB ----------
+class Tmdb:
+    def __init__(self, token):
+        # v3-API-Keys haben 32 Zeichen, alles andere ist ein Bearer-Token
+        self.key = token if len(token) == 32 else None
+        self.headers = {} if self.key else {"Authorization": f"Bearer {token}"}
+        self.calls = 0
+
+    def get(self, path, **params):
+        if self.key:
+            params["api_key"] = self.key
+        self.calls += 1
+        return http("GET", f"{TMDB}{path}?{urllib.parse.urlencode(params)}", self.headers)
+
+    def lookup(self, app, media):
+        """{"genres": [...], "de": [Freigaben], "us": [...]} oder None, wenn TMDB den Titel nicht kennt"""
+        tmdb_id = media.get("tmdbId")
+        if app == "sonarr" and not tmdb_id and media.get("tvdbId"):
+            hits = self.get(f"/find/{media['tvdbId']}", external_source="tvdb_id").get("tv_results") or []
+            tmdb_id = hits[0]["id"] if hits else None
+        if not tmdb_id:
+            return None
+        kind, extra = ("tv", "content_ratings") if app == "sonarr" else ("movie", "release_dates")
+        try:
+            d = self.get(f"/{kind}/{tmdb_id}", language="de-DE", append_to_response=extra)
+        except ApiError as e:
+            if e.status == 404:
+                return None
+            raise
+        out = {"genres": [g["name"] for g in d.get("genres") or []], "de": [], "us": []}
+        for r in (d.get(extra) or {}).get("results") or []:
+            land = r["iso_3166_1"].lower()
+            if land in ("de", "us"):
+                found = [r.get("rating")] if app == "sonarr" else [x.get("certification") for x in r["release_dates"]]
+                out[land] += [f.strip() for f in found if f and f.strip()]
+        return out
+
+
+def ages(info):
+    """(niedrigste, höchste Altersgrenze, Anzeige, geschätzt?) oder None ohne verwertbare Freigabe"""
+    # Mehrere Einträge (Kino, Blu-ray, Langfassung) können sich unterscheiden
+    de = sorted({DE[x.upper().replace("FSK", "").strip()] for x in info["de"]
+                 if x.upper().replace("FSK", "").strip() in DE})
+    if de:
+        return de[0], de[-1], "FSK " + "/".join(map(str, de)), False
+    us = {x: US[x.lower()] for x in info["us"] if x.lower() in US}
+    if us:
+        return min(us.values()), max(us.values()), f"US {'/'.join(sorted(us))}, geschätzt", True
+    return None
+
+
+# ---------- Snapshot ----------
+class Snapshot:
+    def __init__(self, path, refresh):
+        self.path = path
+        self.data = {"titles": {}, "never": {}}
+        if path.exists():
+            try:
+                self.data.update(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as e:
+                print(f"⚠️ Snapshot unlesbar, wird neu angelegt: {e}")
+        self.refresh = refresh  # alte Einträge bleiben, bis neue da sind
+
+    def fresh(self, key):
+        e = self.data["titles"].get(key)
+        if not e or self.refresh:
+            return False
+        rated = e["info"] and ages(e["info"])
+        return time.time() - e["at"] < (TTL_RATED if rated else TTL_UNRATED)
+
+    def save(self):
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print(f"⚠️ Snapshot konnte nicht gespeichert werden: {e}")
+
+
+# ---------- Sonarr/Radarr ----------
+class Arr:
+    def __init__(self, app, url, key):
+        self.app = app
+        self.__dict__.update(APPS[app])
+        self.base, self.headers = url.rstrip("/") + "/api/v3", {"X-Api-Key": key}
+
+    def call(self, method, path, /, body=None, **params):
+        query = "?" + urllib.parse.urlencode(params) if params else ""
+        return http(method, self.base + path + query, self.headers, body)
+
+    def folders(self, root):
+        r = self.call("GET", "/filesystem", path=root + "/") or {}
+        return {d["name"] for d in r.get("directories") or []}
+
+    def move(self, items, root):
+        """Verschiebt gesammelt und gibt die Titel zurück, die nicht angekommen sind."""
+        def running():
+            return {c["id"]: c for c in self.call("GET", "/command") if c.get("name") == self.command}
+        before = set(running())
+        self.call("PUT", f"{self.list}/editor", {self.ids: [m["id"] for m in items],
+                                                 "rootFolderPath": root, "moveFiles": True})
+        started = time.time()
+        while True:
+            time.sleep(2)
+            mine = [c for i, c in running().items() if i not in before]
+            if any(c["status"] in ("queued", "started") for c in mine):
+                continue
+            if mine or time.time() - started > 30:
+                break
+        now = {m["id"]: m for m in self.call("GET", self.list)}
+        there = self.folders(root)
+        return [m for m in items if parent(now[m["id"]]["path"]) != root or name(now[m["id"]]["path"]) not in there]
+
+
+def parent(path):
+    return str(PurePosixPath(path).parent)
+
+
+def name(path):
+    return PurePosixPath(path).name
+
+
+def root_of(path, roots):
+    """Genauester Root-Ordner, auch wenn einer im anderen liegt (/movies und /movies/KIDS)"""
+    return max((r for r in roots if path.startswith(r + "/")), key=len, default=None)
+
+
+def pick_root(roots, wanted):
+    hits = [r for r in roots if r == wanted.rstrip("/") or name(r).lower() == wanted.lower()]
+    if len(hits) != 1:
+        problem = "ist mehrdeutig" if hits else "gibt es nicht"
+        sys.exit(f"❌ Root-Ordner '{wanted}' {problem}. Vorhanden:\n   " + "\n   ".join(roots)
+                 + "\n   Auswahl mit --kids und --default (Name oder ganzer Pfad).")
+    return hits[0]
+
+
+# ---------- Ablauf ----------
+def fetch_tmdb(tmdb, snap, app, library, key):
+    todo = [m for m in library if not snap.fresh(key(m))]
+    print(f"📦 Snapshot: {len(library) - len(todo)} von {len(library)} übernommen, {len(todo)} werden bei TMDB abgefragt")
+    errors = 0
+
+    def one(m):
+        try:
+            return m, tmdb.lookup(app, m), None
+        except ApiError as e:
+            return m, None, e
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            for n, (m, info, err) in enumerate(pool.map(one, todo), 1):
+                if err:
+                    if err.status == 401:
+                        pool.shutdown(cancel_futures=True)
+                        sys.exit("❌ TMDB lehnt den Token ab (TMDB_TOKEN prüfen).")
+                    errors += 1
+                    print(f"   ⚠️ {m['title']}: {err}")
+                else:
+                    snap.data["titles"][key(m)] = {"at": time.time(), "info": info}
+                if n % 100 == 0:
+                    print(f"   {n}/{len(todo)}", flush=True)
+                    snap.save()
+    finally:
+        snap.save()
+    return errors
+
+
+def classify(snap, library, key, roots, kids, default, max_age, genres):
+    moves, unrated = {kids: [], default: []}, []
+    for m in library:
+        entry = snap.data["titles"].get(key(m))
+        if not entry:
+            continue  # Abfrage fehlgeschlagen, wurde schon gemeldet
+        info = entry["info"]
+        rating = info and ages(info)
+        if not rating:
+            unrated.append(m)
+            continue
+        low, high, text, guess = rating
+        root = root_of(m["path"], roots)
+        # Nur eindeutige Fälle: nach KIDS zählt die höchste, aus KIDS heraus die niedrigste Freigabe
+        if root == default and high <= max_age \
+                and (not genres or genres & {g.lower() for g in info["genres"]}):
+            target = kids
+        elif root == kids and low > max_age:
+            target = default
+        else:
+            continue
+        if snap.data["never"].get(key(m)) != name(target):
+            moves[target].append({"media": m, "text": text, "guess": guess, "genres": info["genres"]})
+    return moves, unrated
+
+
+def line(x):
+    m = x["media"]
+    year = f" ({m['year']})" if m.get("year") else ""
+    return f"{m['title']}{year}  [{x['text']}]  {', '.join(x['genres'])}"
+
+
+def confirm(moves, target, snap, key):
+    """Gibt die bestätigten Titel zurück. Schätzungen werden immer einzeln gefragt."""
+    a = input(f"\nNach {target}: [a]lle, [e]inzeln fragen, Enter = keine: ").strip().lower()
+    if a not in ("a", "e"):
+        return []
+    out = []
+    for x in moves:
+        if a == "a" and not x["guess"]:
+            out.append(x["media"])
+            continue
+        b = input(f"   {line(x)}\n      verschieben? (y/n/nie/q): ").strip().lower()
+        if b == "y":
+            out.append(x["media"])
+        elif b == "nie":
+            snap.data["never"][key(x["media"])] = name(target)
+            snap.save()
+        elif b == "q":
+            break
+    return out
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Serien/Filme nach Altersfreigabe in die richtige Bibliothek sortieren")
+    ap.add_argument("app", choices=sorted(APPS, reverse=True))
+    ap.add_argument("--move", action="store_true", help="verschieben (mit Rückfrage), sonst nur anzeigen")
+    ap.add_argument("--max-age", type=int, default=6, choices=sorted(DE.values()), help="höchste Freigabe für KIDS (Standard: 6)")
+    ap.add_argument("--genres", default="Animation,Familie,Kids",
+                    help='für DEFAULT → KIDS nötige Genres, "" = egal (Standard: Animation,Familie,Kids)')
+    ap.add_argument("--kids", default="KIDS", help="Root-Ordner für Kinder: Name oder ganzer Pfad")
+    ap.add_argument("--default", default="DEFAULT", help="Root-Ordner für alles andere: Name oder ganzer Pfad")
+    ap.add_argument("--url", help="Standard: <APP>_URL oder http://localhost:<Port>")
+    ap.add_argument("--refresh", action="store_true", help="alle Titel neu bei TMDB abfragen")
+    ap.add_argument("--snapshot", type=Path, default=Path(__file__).resolve().with_name("sortbyage.json"))
+    return ap.parse_args()
+
+
+def run(args):
+    env = args.app.upper()
+    arr_key, token = os.environ.get(f"{env}_API_KEY"), os.environ.get("TMDB_TOKEN")
+    if not arr_key or not token:
+        sys.exit(f"❌ Umgebungsvariablen {env}_API_KEY und TMDB_TOKEN müssen gesetzt sein.")
+    if args.move and not sys.stdin.isatty():
+        sys.exit("❌ --move braucht ein Terminal für die Rückfragen.")
+    arr = Arr(args.app, args.url or os.environ.get(f"{env}_URL") or f"http://localhost:{APPS[args.app]['port']}", arr_key)
+    status = arr.call("GET", "/system/status")
+    if status.get("appName", arr.name).lower() != args.app:
+        sys.exit(f"❌ Unter {arr.base} läuft {status['appName']}, nicht {arr.name}.")
+
+    rootfolders = arr.call("GET", "/rootfolder")
+    roots = [r["path"].rstrip("/") for r in rootfolders]
+    kids, default = pick_root(roots, args.kids), pick_root(roots, args.default)
+    if kids == default:
+        sys.exit("❌ --kids und --default zeigen auf denselben Ordner.")
+    library = [m for m in arr.call("GET", arr.list) if root_of(m["path"], roots) in (kids, default)]
+    print(f"✅ {arr.name} {status['version']}: {len(library)} Titel in {default} und {kids}")
+
+    snap, tmdb = Snapshot(args.snapshot, args.refresh), Tmdb(token)
+    ext = "tvdbId" if args.app == "sonarr" else "tmdbId"
+
+    def key(m):
+        return f"{args.app}:{m[ext]}"
+    errors = fetch_tmdb(tmdb, snap, args.app, library, key)
+    genres = {g.strip().lower() for g in args.genres.split(",") if g.strip()}
+    moves, unrated = classify(snap, library, key, roots, kids, default, args.max_age, genres)
+
+    if unrated:
+        print(f"\n❔ Ohne Altersfreigabe, bleiben wo sie sind ({len(unrated)}):")
+        for m in sorted(unrated, key=lambda m: m["title"]):
+            print(f"   {m['title']}  ({name(root_of(m['path'], roots))})")
+    unmapped = [f for r in rootfolders if r["path"].rstrip("/") in (kids, default) for f in r.get("unmappedFolders") or []]
+    if unmapped:
+        print(f"\n📁 {len(unmapped)} Ordner kennt {arr.name} nicht, sie werden nicht geprüft: "
+              + ", ".join(f["name"] for f in unmapped[:10]) + (" …" if len(unmapped) > 10 else ""))
+    for target, found in moves.items():
+        # Gibt es den Ordner am Ziel schon, würden beide vermischt
+        taken = {n.lower() for n in arr.folders(target)} if found else set()
+        clash = [x for x in found if name(x["media"]["path"]).lower() in taken]
+        moves[target] = found = sorted((x for x in found if x not in clash), key=lambda x: x["media"]["title"])
+        print(f"\n📋 Nach {target} ({len(found)}):")
+        for x in found:
+            print(f"   {line(x)}")
+        for x in clash:
+            print(f"   ⚠️ {x['media']['title']}: Ordner existiert dort schon, wird ausgelassen")
+    print(f"\n🌐 TMDB-Abfragen: {tmdb.calls}")
+
+    failed = 0
+    if not args.move:
+        if any(moves.values()):
+            print("💡 Nichts verschoben. Mit --move verschieben.")
+        return 1 if errors else 0
+    for target, found in moves.items():
+        chosen = confirm(found, target, snap, key) if found else []
+        if not chosen:
+            continue
+        print(f"🚚 {arr.name} verschiebt {len(chosen)} Titel nach {target} …", flush=True)
+        bad = arr.move(chosen, target)
+        failed += len(bad)
+        print(f"   ✅ {len(chosen) - len(bad)} verschoben")
+        for m in bad:
+            print(f"   ❌ {m['title']}: nicht bestätigt, siehe {arr.name} → System → Log Files")
+    return 1 if failed or errors else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run(parse_args()))
+    except ApiError as e:
+        sys.exit(f"❌ {e}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nAbgebrochen. Ein schon gestartetes Verschieben läuft in Sonarr/Radarr weiter.")
