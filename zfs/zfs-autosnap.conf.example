@@ -1,0 +1,22 @@
+# Copy to /boot/extra/zfs-autosnap/zfs-autosnap.conf. Sourced by bash.
+
+# TRUE = snapshots of exactly this dataset (not recursive).
+# Anything not listed is ignored.
+DATASETS["tank/appdata"]="TRUE"
+DATASETS["tank/documents"]="TRUE"
+DATASETS["tank/downloads"]="FALSE"
+
+EMAIL="you@example.com"
+SENDER="unraid@example.com"
+
+# Snapshots to keep per class, 0 = class switched off
+KEEP_HOURLY=24
+KEEP_DAILY=7
+KEEP_WEEKLY=4
+KEEP_MONTHLY=0
+
+# No new snapshots above this pool usage in percent, 0 = never pause
+PAUSE_CAPACITY=95
+
+# Repeat open critical problems after this many hours, 0 = never
+REMIND_HOURS=24

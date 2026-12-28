@@ -1,0 +1,26 @@
+# Copy to /boot/extra/zfs-monitor/zfs-monitor.conf. Sourced by bash.
+
+# Separated by spaces. A pool listed here but not imported raises an alert.
+POOLS="tank backup"
+
+EMAIL="you@example.com"
+SENDER="unraid@example.com"
+
+# Weekly report: 1 = Monday ... 7 = Sunday, earliest hour
+REPORT_DAY=1
+REPORT_HOUR=7
+
+# Thresholds
+WARN_CAPACITY=80
+CRIT_CAPACITY=90
+SCRUB_MAX_AGE_DAYS=35
+REMIND_HOURS=24
+
+# Starts a scrub when the last one is older than SCRUB_INTERVAL_DAYS,
+# one pool at a time and only between these hours
+AUTO_SCRUB=yes
+SCRUB_INTERVAL_DAYS=30
+SCRUB_WINDOW="1-5"
+
+# Also send alerts to the Unraid notification center
+UNRAID_NOTIFY=no
