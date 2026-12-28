@@ -1,4 +1,3 @@
-import importlib.util
 import os
 import subprocess
 import sys
@@ -7,20 +6,6 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).parent.parent / "opnsense" / "opnsense-ha-monitor.py"
-EXAMPLE = SCRIPT.with_name("opnsense-ha-monitor.env.example")
-
-
-@pytest.fixture
-def mon(monkeypatch):
-    for line in EXAMPLE.read_text().splitlines():
-        if "=" in line and not line.startswith("#"):
-            monkeypatch.setenv(*line.split("=", 1))
-    monkeypatch.setenv("OPNSENSE_HA_CONFIG", "/nonexistent")
-    spec = importlib.util.spec_from_file_location("ha_monitor", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "ha_monitor", module)
-    spec.loader.exec_module(module)
-    return module
 
 
 def cluster(mon, primary, backup, vip=True):
